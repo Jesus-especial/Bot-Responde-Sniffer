@@ -58,10 +58,14 @@ FREE_TRIAL_TEXT = "ESCRIBE AQUÍ EL TEXTO DE PRUEBA GRATIS"
 MENU_KEYBOARD: dict[str, Any] = {
     "inline_keyboard": [
         [{"text": "🚀 Abrir Mini App", "web_app": {"url": APP_URL}}],
-        [{"text": "📢 Canal oficial", "url": CHANNEL_URL}],
-        [{"text": "ℹ️ Cómo funciona", "callback_data": "how_it_works"}],
-        [{"text": "🆓 Prueba gratis", "callback_data": "free_trial"}],
-        [{"text": "📲 Soporte", "url": SUPPORT_URL}],
+        [
+            {"text": "📢 Canal oficial", "url": CHANNEL_URL},
+            {"text": "📲 Soporte", "url": SUPPORT_URL},
+        ],
+        [
+            {"text": "ℹ️ Cómo funciona", "callback_data": "how_it_works"},
+            {"text": "🆓 Prueba gratis", "callback_data": "free_trial"},
+        ],
     ]
 }
 DETAIL_KEYBOARD: dict[str, Any] = {
@@ -112,22 +116,7 @@ async def send_start_menu(
     client: httpx.AsyncClient,
     chat_id: int,
 ) -> None:
-    previous_message_ids = MENU_MESSAGE_IDS.pop(chat_id, set())
-    for message_id in previous_message_ids:
-        try:
-            await telegram_call(
-                client,
-                "deleteMessage",
-                {
-                    "chat_id": chat_id,
-                    "message_id": message_id,
-                },
-            )
-        except (httpx.HTTPError, TelegramAPIError):
-            logger.exception(
-                "No se pudo borrar un mensaje anterior del menú para chat_id=%s.",
-                chat_id,
-            )
+    await clear_menu_messages(client, chat_id)
 
     try:
         await telegram_call(
@@ -154,11 +143,42 @@ async def send_start_menu(
     track_menu_message(chat_id, result)
 
 
-def track_menu_message(chat_id: int, result: Any) -> None:
+async def clear_menu_messages(
+    client: httpx.AsyncClient,
+    chat_id: int,
+    additional_message_id: int | None = None,
+) -> None:
+    message_ids = MENU_MESSAGE_IDS.pop(chat_id, set())
+    if additional_message_id is not None:
+        message_ids.add(additional_message_id)
+
+    remaining_message_ids: set[int] = set()
+    for message_id in message_ids:
+        try:
+            await telegram_call(
+                client,
+                "deleteMessage",
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                },
+            )
+        except (httpx.HTTPError, TelegramAPIError):
+            logger.exception(
+                "No se pudo borrar un mensaje anterior del menú para chat_id=%s.",
+                chat_id,
+            )
+            remaining_message_ids.add(message_id)
+    if remaining_message_ids:
+        MENU_MESSAGE_IDS[chat_id] = remaining_message_ids
+
+
+def track_menu_message(chat_id: int, result: Any) -> int:
     message_id = result.get("message_id") if isinstance(result, dict) else None
     if not isinstance(message_id, int):
         raise TelegramAPIError("Telegram no devolvió el message_id del menú.")
     MENU_MESSAGE_IDS.setdefault(chat_id, set()).add(message_id)
+    return message_id
 
 
 async def send_callback_response(
@@ -191,19 +211,8 @@ async def send_callback_response(
         return
 
     if data == "back_to_menu":
-        await telegram_call(
-            client,
-            "deleteMessage",
-            {
-                "chat_id": chat_id,
-                "message_id": message_id,
-            },
-        )
-        tracked_message_ids = MENU_MESSAGE_IDS.get(chat_id)
-        if tracked_message_ids is not None:
-            tracked_message_ids.discard(message_id)
-            if not tracked_message_ids:
-                MENU_MESSAGE_IDS.pop(chat_id, None)
+        await clear_menu_messages(client, chat_id, message_id)
+        await send_start_menu(client, chat_id)
         return
 
     if data == "how_it_works":
@@ -212,6 +221,8 @@ async def send_callback_response(
         text = FREE_TRIAL_TEXT
     else:
         return
+
+    await clear_menu_messages(client, chat_id, message_id)
 
     result = await telegram_call(
         client,
