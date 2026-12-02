@@ -19,7 +19,7 @@ CHANNEL_URL = os.getenv(
 SUPPORT_URL = os.getenv("SUPPORT_URL", "https://t.me/realnexo").strip()
 WELCOME_IMAGE_URL = os.getenv(
     "WELCOME_IMAGE_URL",
-    f"{APP_URL.rstrip('/')}/assets/cryptosniffer-icon.png",
+    "https://i.ibb.co/20GQ66YZ/5eca159a-d9b6-4427-acf8-74a298e74ac1.png",
 ).strip()
 
 if not BOT_TOKEN:
@@ -46,28 +46,28 @@ POLL_SECONDS = 25
 POLL_RETRY_SECONDS = 3
 
 START_CAPTION = (
-    "Bienvenido a CryptoSniffer.\n"
-    "Abre la Mini App o elige una opción:"
+    "Bienvenido a Crypto Sniffer.\n\n"
+    "Toque el botón de abajo para iniciar la Mini App, o explore el menú para obtener más información."
 )
 HOW_IT_WORKS_TEXT = (
     "Abre la Mini App, selecciona y configura una red disponible y pulsa "
     "“Sniff” para iniciar. La demo gratis permite usar BTC; los planes "
     "habilitan más redes."
 )
-PLANS_TEXT = (
-    "Para ver las opciones de plan, abre la Mini App y toca una red bloqueada."
-)
-
+FREE_TRIAL_TEXT = "ESCRIBE AQUÍ EL TEXTO DE PRUEBA GRATIS"
 MENU_KEYBOARD: dict[str, Any] = {
     "inline_keyboard": [
         [{"text": "🚀 Abrir Mini App", "web_app": {"url": APP_URL}}],
         [{"text": "📢 Canal oficial", "url": CHANNEL_URL}],
-        [
-            {"text": "ℹ️ Cómo funciona", "callback_data": "how_it_works"},
-            {"text": "💎 Ver planes", "callback_data": "plans"},
-        ],
-        [{"text": "🆓 Prueba gratis (BTC)", "web_app": {"url": APP_URL}}],
+        [{"text": "ℹ️ Cómo funciona", "callback_data": "how_it_works"}],
+        [{"text": "🆓 Prueba gratis", "callback_data": "free_trial"}],
         [{"text": "📲 Soporte", "url": SUPPORT_URL}],
+    ]
+}
+DETAIL_KEYBOARD: dict[str, Any] = {
+    "inline_keyboard": [
+        [{"text": "🚀 Abrir Mini App", "web_app": {"url": APP_URL}}],
+        [{"text": "⬅️ Atrás", "callback_data": "back_to_menu"}],
     ]
 }
 
@@ -76,6 +76,8 @@ OPEN_APP_MENU_BUTTON: dict[str, Any] = {
     "text": "Open App",
     "web_app": {"url": APP_URL},
 }
+
+MENU_MESSAGE_IDS: dict[int, set[int]] = {}
 
 
 class TelegramAPIError(RuntimeError):
@@ -110,6 +112,23 @@ async def send_start_menu(
     client: httpx.AsyncClient,
     chat_id: int,
 ) -> None:
+    previous_message_ids = MENU_MESSAGE_IDS.pop(chat_id, set())
+    for message_id in previous_message_ids:
+        try:
+            await telegram_call(
+                client,
+                "deleteMessage",
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                },
+            )
+        except (httpx.HTTPError, TelegramAPIError):
+            logger.exception(
+                "No se pudo borrar un mensaje anterior del menú para chat_id=%s.",
+                chat_id,
+            )
+
     try:
         await telegram_call(
             client,
@@ -122,7 +141,7 @@ async def send_start_menu(
     except TelegramAPIError:
         logger.exception("No se pudo configurar el botón Open App para chat_id=%s.", chat_id)
 
-    await telegram_call(
+    result = await telegram_call(
         client,
         "sendPhoto",
         {
@@ -132,6 +151,14 @@ async def send_start_menu(
             "reply_markup": MENU_KEYBOARD,
         },
     )
+    track_menu_message(chat_id, result)
+
+
+def track_menu_message(chat_id: int, result: Any) -> None:
+    message_id = result.get("message_id") if isinstance(result, dict) else None
+    if not isinstance(message_id, int):
+        raise TelegramAPIError("Telegram no devolvió el message_id del menú.")
+    MENU_MESSAGE_IDS.setdefault(chat_id, set()).add(message_id)
 
 
 async def send_callback_response(
@@ -159,26 +186,43 @@ async def send_callback_response(
         {"callback_query_id": callback_id},
     )
 
+    message_id = message.get("message_id")
+    if not isinstance(message_id, int):
+        return
+
+    if data == "back_to_menu":
+        await telegram_call(
+            client,
+            "deleteMessage",
+            {
+                "chat_id": chat_id,
+                "message_id": message_id,
+            },
+        )
+        tracked_message_ids = MENU_MESSAGE_IDS.get(chat_id)
+        if tracked_message_ids is not None:
+            tracked_message_ids.discard(message_id)
+            if not tracked_message_ids:
+                MENU_MESSAGE_IDS.pop(chat_id, None)
+        return
+
     if data == "how_it_works":
         text = HOW_IT_WORKS_TEXT
-    elif data == "plans":
-        text = PLANS_TEXT
+    elif data == "free_trial":
+        text = FREE_TRIAL_TEXT
     else:
         return
 
-    await telegram_call(
+    result = await telegram_call(
         client,
         "sendMessage",
         {
             "chat_id": chat_id,
             "text": text,
-            "reply_markup": {
-                "inline_keyboard": [
-                    [{"text": "🚀 Abrir Mini App", "web_app": {"url": APP_URL}}]
-                ]
-            },
+            "reply_markup": DETAIL_KEYBOARD,
         },
     )
+    track_menu_message(chat_id, result)
 
 
 async def process_update(
