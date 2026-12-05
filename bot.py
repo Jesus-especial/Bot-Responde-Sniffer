@@ -8,6 +8,15 @@ import httpx
 
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+AFFILIATES_SETTING = os.getenv("AFFILIATES_ENABLED", "false").strip().lower()
+if AFFILIATES_SETTING not in ("true", "false"):
+    raise RuntimeError("AFFILIATES_ENABLED debe ser true o false.")
+AFFILIATES_ENABLED = AFFILIATES_SETTING == "true"
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_API_KEY = (
+    os.getenv("SUPABASE_SECRET_KEY", "").strip()
+    or os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+)
 APP_URL = os.getenv(
     "APP_URL",
     "https://bot-sniffer.inverfast-ec.workers.dev/",
@@ -24,6 +33,12 @@ WELCOME_IMAGE_URL = os.getenv(
 
 if not BOT_TOKEN:
     raise RuntimeError("Falta la variable TELEGRAM_BOT_TOKEN.")
+if AFFILIATES_ENABLED and (not SUPABASE_URL or not SUPABASE_API_KEY):
+    raise RuntimeError("Afiliados requiere SUPABASE_URL y una clave privada de Supabase.")
+if AFFILIATES_ENABLED:
+    parsed_supabase_url = urlparse(SUPABASE_URL)
+    if parsed_supabase_url.scheme != "https" or not parsed_supabase_url.netloc:
+        raise RuntimeError("SUPABASE_URL debe ser una URL HTTPS válida.")
 
 for setting_name, setting_value in (
     ("APP_URL", APP_URL),
@@ -88,9 +103,39 @@ class TelegramAPIError(RuntimeError):
     pass
 
 
+class AffiliateAPIError(RuntimeError):
+    pass
+
+
 def is_start_command(text: str) -> bool:
     parts = text.strip().split(maxsplit=1)
     return bool(parts) and parts[0].split("@", 1)[0].lower() == "/start"
+
+
+async def record_affiliate_start(
+    client: httpx.AsyncClient, update_id: int, client_id: int, text: str
+) -> None:
+    parts = text.strip().split(maxsplit=1)
+    headers = {"apikey": SUPABASE_API_KEY, "Content-Type": "application/json"}
+    if not SUPABASE_API_KEY.startswith("sb_secret_"):
+        headers["Authorization"] = f"Bearer {SUPABASE_API_KEY}"
+    response = await client.post(
+        f"{SUPABASE_URL}/rest/v1/rpc/record_affiliate_start",
+        headers=headers,
+        json={
+            "p_update_id": update_id,
+            "p_client_id": client_id,
+            "p_code": parts[1] if len(parts) == 2 else None,
+        },
+    )
+    if not response.is_success:
+        raise AffiliateAPIError(f"No se pudo registrar /start en Supabase (HTTP {response.status_code}).")
+    try:
+        result = response.json()
+    except ValueError as error:
+        raise AffiliateAPIError("Supabase devolvió una respuesta de /start inválida.") from error
+    if not isinstance(result, dict) or not result.get("event_id"):
+        raise AffiliateAPIError("Supabase no confirmó el registro de /start.")
 
 
 async def telegram_call(
@@ -252,6 +297,13 @@ async def process_update(
             and isinstance(text, str)
             and is_start_command(text)
         ):
+            if AFFILIATES_ENABLED:
+                sender = message.get("from")
+                sender_id = sender.get("id") if isinstance(sender, dict) else None
+                update_id = update.get("update_id")
+                if not isinstance(update_id, int) or sender_id != chat_id or chat_id <= 0:
+                    raise AffiliateAPIError("No se pudo verificar el remitente o la actualización de /start.")
+                await record_affiliate_start(client, update_id, chat_id, text)
             await send_start_menu(client, chat_id)
         return
 
@@ -285,15 +337,20 @@ async def run() -> None:
                 updates = await telegram_call(client, "getUpdates", payload)
                 for update in updates or []:
                     update_id = update.get("update_id")
-                    if isinstance(update_id, int):
+                    if not AFFILIATES_ENABLED and isinstance(update_id, int):
                         offset = update_id + 1
                     try:
                         await process_update(client, update)
-                    except (httpx.HTTPError, TelegramAPIError):
+                    except (httpx.HTTPError, TelegramAPIError, AffiliateAPIError):
                         logger.exception(
                             "No se pudo procesar la actualización update_id=%s.",
                             update_id,
                         )
+                        if AFFILIATES_ENABLED:
+                            await asyncio.sleep(POLL_RETRY_SECONDS)
+                            break
+                    if AFFILIATES_ENABLED and isinstance(update_id, int):
+                        offset = update_id + 1
             except (httpx.HTTPError, TelegramAPIError):
                 logger.exception("Error consultando Telegram; se reintentará.")
                 await asyncio.sleep(POLL_RETRY_SECONDS)
